@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Automatic Media Manager — Mehfil</title>
+
+<style>
+body {
+    background:#10121b;
+    color:white;
+    font-family:Arial, sans-serif;
+    padding:20px;
+}
+
+.controls {
+    display:flex;
+    gap:10px;
+    flex-wrap:wrap;
+    margin:20px 0;
+    align-items:center;
+}
+
+input, select, button {
+    padding:12px;
+    border-radius:8px;
+    border:0;
+    font-size:14px;
+}
+
+input[type="text"], input[type="search"], select {
+    background:#202536;
+    color:white;
+    border:1px solid rgba(255,255,255,0.1);
+}
+
+button {
+    background:#6655e8;
+    color:white;
+    cursor:pointer;
+    font-weight:bold;
+    transition:0.2s;
+}
+
+button:hover {
+    background:#7868f0;
+}
+
+.primary-upload {
+    background:linear-gradient(135deg, #fbbf24, #d97706);
+    color:#111;
+}
+
+#media {
+    display:grid;
+    grid-template-columns:repeat(auto-fill,minmax(240px,1fr));
+    gap:16px;
+    margin-top:16px;
+}
+
+.card {
+    padding:14px;
+    background:#202536;
+    border-radius:12px;
+    border:1px solid rgba(255,255,255,0.08);
+    display:flex;
+    flex-direction:column;
+    justify-content:space-between;
+    gap:10px;
+    overflow:hidden;
+}
+
+.card img {
+    width:100%;
+    height:160px;
+    object-fit:contain;
+    background:#10121b;
+    border-radius:8px;
+}
+
+.card audio {
+    width:100%;
+    margin-top:4px;
+}
+
+.card p {
+    overflow-wrap:anywhere;
+    margin:0;
+}
+
+.card .meta {
+    font-size:11px;
+    color:#a5b2c5;
+}
+
+.delete {
+    background:#d93636;
+    color:white;
+}
+.delete:hover {
+    background:#ef4444;
+}
+#fileInput { display:none; }
+</style>
+</head>
+
+<body>
+
+<h1>Firebase Live Media Manager — Mehfil</h1>
+<p id="status" style="color:#fbbf24">Connecting to unified live Firebase media stream...</p>
+
+<div class="controls">
+<input id="search" type="search" placeholder="Search media by title or name">
+
+<select id="filter">
+<option value="all">All media</option>
+<option value="audio">Songs</option>
+<option value="images">Images and logos</option>
+</select>
+
+<button id="uploadTrigger" class="primary-upload">＋ Upload New Media</button>
+<button id="refresh">Refresh Stream</button>
+<input type="file" id="fileInput" accept="audio/*,image/*" multiple>
+</div>
+
+<h3 id="count">0 files</h3>
+
+<div id="media"></div>
+
+<!-- Firebase Web SDK v10 Compat -->
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-storage-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-database-compat.js"></script>
+
+<script>
+const firebaseConfig = {
+ apiKey: "AIzaSyADUMXmdH5YpFIHvs_1uEr-ns4_Os_CnsA",
+ authDomain: "mehfil-audio.firebaseapp.com",
+ databaseURL: "https://mehfil-audio-default-rtdb.firebaseio.com",
+ projectId: "mehfil-audio",
+ storageBucket: "mehfil-audio.firebasestorage.app",
+ messagingSenderId: "569076361855",
+ appId: "1:569076361855:android:f2ff55099e2b364b8cad4a"
+};
+
+if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const db = firebase.firestore();
+const storage = firebase.storage();
+const rtdb = firebase.database();
+
+const mediaCatalog = new Map(); // Shared Key -> MediaItem
+let activeListeners = [];
+
+const status = document.getElementById("status");
+const container = document.getElementById("media");
+const fileInput = document.getElementById("fileInput");
+
+function escapeHtml(v) { return String(v || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+// Helper to sanitize keys for uniform mapping
+function getMediaKey(name, url) {
+  if (url) return url;
+  return String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+// 1. Unified Real-Time Firebase Listeners (Matching mehfil-admin.html)
+function startLiveMediaSync() {
+  status.textContent = "Live sync active — Listening for updates...";
+
+  // Realtime Database - Songs
+  const rtdbSongsRef = rtdb.ref('mehfil/uploads/songs');
+  rtdbSongsRef.on('value', snap => {
+    const data = snap.val() || {};
+    Object.keys(data).forEach(key => {
+      const d = data[key];
+      const mKey = getMediaKey(d.name || d.title, d.src || d.url);
+      mediaCatalog.set(mKey, {
+        id: mKey,
+        name: d.title || d.name || 'Untitled Track',
+        artist: d.artist || 'App User',
+        url: d.src || d.url,
+        path: d.path || '',
+        type: 'audio',
+        rtdbNode: 'mehfil/uploads/songs/' + key
+      });
+    });
+    render();
+  });
+  activeListeners.push(() => rtdbSongsRef.off());
+
+  // Realtime Database - Images
+  const rtdbImagesRef = rtdb.ref('mehfil/uploads/images');
+  rtdbImagesRef.on('value', snap => {
+    const data = snap.val() || {};
+    Object.keys(data).forEach(key => {
+      const d = data[key];
+      const mKey = getMediaKey(d.name, d.url || d.src);
+      mediaCatalog.set(mKey, {
+        id: mKey,
+        name: d.name || 'Cover Artwork',
+        url: d.url || d.src,
+        path: d.path || '',
+        type: 'images',
+        rtdbNode: 'mehfil/uploads/images/' + key
+      });
+    });
+    render();
+  });
+  activeListeners.push(() => rtdbImagesRef.off());
+
+  // Firestore - userSongs
+  const firestoreSongsUnsub = db.collection('userSongs').onSnapshot(snap => {
+    snap.docChanges().forEach(change => {
+      const d = change.doc.data();
+      const mKey = getMediaKey(d.title || d.name, d.src || d.url);
+      if (change.type === 'removed') {
+        mediaCatalog.delete(mKey);
+      } else {
+        mediaCatalog.set(mKey, {
+          id: mKey,
+          name: d.title || d.name || 'Untitled Track',
+          artist: d.artist || 'App User',
+          url: d.src || d.url,
+          path: d.path || '',
+          type: 'audio',
+          firestoreDoc: 'userSongs/' + change.doc.id
+        });
+      }
+    });
+    render();
+  });
+  activeListeners.push(firestoreSongsUnsub);
+
+  // Firestore - mediaUploads
+  const firestoreImagesUnsub = db.collection('mediaUploads').onSnapshot(snap => {
+    snap.docChanges().forEach(change => {
+      const d = change.doc.data();
+      const mKey = getMediaKey(d.name, d.url);
+      if (change.type === 'removed') {
+        mediaCatalog.delete(mKey);
+      } else {
+        mediaCatalog.set(mKey, {
+          id: mKey,
+          name: d.name || 'Image Logo',
+          url: d.url,
+          path: d.path || '',
+          type: 'images',
+          firestoreDoc: 'mediaUploads/' + change.doc.id
+        });
+      }
+    });
+    render();
+  });
+  activeListeners.push(firestoreImagesUnsub);
+
+  // Also perform storage scan for complete coverage
+  scanStorageBucket();
+}
+
+async function scanFolder(folder, type) {
+  try {
+    const result = await storage.ref(folder).listAll();
+    for (const item of result.items) {
+      const url = await item.getDownloadURL();
+      const mKey = getMediaKey(item.name, url);
+      if (!mediaCatalog.has(mKey)) {
+        mediaCatalog.set(mKey, {
+          id: mKey,
+          name: item.name,
+          url: url,
+          path: item.fullPath,
+          type: type,
+          storageRef: item
+        });
+      }
+    }
+    for (const sub of result.prefixes) {
+      await scanFolder(sub.fullPath, type);
+    }
+  } catch (e) { console.warn('Storage scan notice:', folder, e.message); }
+}
+
+async function scanStorageBucket() {
+  await Promise.all([
+    scanFolder('media/audio', 'audio'),
+    scanFolder('media/images', 'images'),
+    scanFolder('songs', 'audio'),
+    scanFolder('covers', 'images')
+  ]);
+  render();
+}
+
+// 2. Render Media Catalogue
+function render() {
+  container.innerHTML = "";
+  const query = document.getElementById("search").value.toLowerCase();
+  const filter = document.getElementById("filter").value;
+
+  const items = Array.from(mediaCatalog.values());
+  const filtered = items.filter(file =>
+    (filter === "all" || file.type === filter) &&
+    (file.name.toLowerCase().includes(query) || (file.path && file.path.toLowerCase().includes(query)))
+  );
+
+  document.getElementById("count").textContent = filtered.length + " files";
+
+  filtered.forEach(file => {
+    const card = document.createElement("div");
+    card.className = "card";
+
+    const title = document.createElement("p");
+    title.innerHTML = `<strong>${escapeHtml(file.name)}</strong>`;
+
+    const meta = document.createElement("p");
+    meta.className = "meta";
+    meta.textContent = file.artist ? `Artist: ${file.artist}` : `Path: ${file.path || 'Live Stream'}`;
+
+    let preview;
+    if (file.type === "audio") {
+      preview = document.createElement("audio");
+      preview.controls = true;
+      preview.preload = "metadata";
+      preview.src = file.url;
+    } else {
+      preview = document.createElement("img");
+      preview.src = file.url;
+      preview.loading = "lazy";
+      preview.alt = file.name;
+    }
+
+    const remove = document.createElement("button");
+    remove.className = "delete";
+    remove.textContent = "Delete Media";
+
+    remove.onclick = async () => {
+      if (!confirm(`Delete "${file.name}" permanently across all connected pages & Firebase?`)) return;
+
+      try {
+        // Delete from Storage if path exists
+        if (file.path) {
+          await storage.ref(file.path).delete().catch(e => console.warn('Storage delete info:', e));
+        } else if (file.storageRef) {
+          await file.storageRef.delete().catch(e => console.warn('Storage ref delete info:', e));
+        }
+
+        // Delete from Firestore
+        if (file.firestoreDoc) {
+          const [col, docId] = file.firestoreDoc.split('/');
+          await db.collection(col).doc(docId).delete().catch(e => console.warn('Firestore doc delete info:', e));
+        }
+
+        // Delete from Realtime Database
+        if (file.rtdbNode) {
+          await rtdb.ref(file.rtdbNode).remove().catch(e => console.warn('RTDB remove info:', e));
+        }
+
+        mediaCatalog.delete(file.id);
+        render();
+        status.textContent = `Deleted "${file.name}" across all live channels.`;
+      } catch (error) {
+        alert("Delete error: " + error.message);
+      }
+    };
+
+    card.append(title, preview, meta, remove);
+    container.appendChild(card);
+  });
+}
+
+// 3. Upload New Media Directly from Manager
+document.getElementById("uploadTrigger").onclick = () => fileInput.click();
+fileInput.onchange = async () => {
+  const files = [...fileInput.files];
+  status.textContent = `Uploading ${files.length} file(s)...`;
+
+  for (const file of files) {
+    const isImage = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|svg)$/i.test(file.name);
+    const folder = isImage ? 'covers' : 'songs';
+    const type = isImage ? 'images' : 'audio';
+    const storagePath = `media/${type}/admin/${Date.now()}_${file.name}`;
+    const storageRef = storage.ref(storagePath);
+
+    try {
+      const snap = await storageRef.put(file);
+      const downloadURL = await snap.ref.getDownloadURL();
+      const mKey = getMediaKey(file.name, downloadURL);
+
+      // Add to local catalog immediately
+      mediaCatalog.set(mKey, {
+        id: mKey,
+        name: file.name,
+        url: downloadURL,
+        path: storagePath,
+        type: type
+      });
+
+      // Sync to Realtime Database
+      const node = isImage ? 'mehfil/uploads/images' : 'mehfil/uploads/songs';
+      await rtdb.ref(node).push({
+        title: file.name.replace(/\.[^.]+$/, ''),
+        name: file.name,
+        artist: 'Admin Studio',
+        src: downloadURL,
+        url: downloadURL,
+        path: storagePath,
+        time: Date.now()
+      });
+
+      // Sync to Firestore
+      const col = isImage ? 'mediaUploads' : 'userSongs';
+      await db.collection(col).add({
+        type: isImage ? 'image' : 'audio',
+        title: file.name.replace(/\.[^.]+$/, ''),
+        name: file.name,
+        url: downloadURL,
+        src: downloadURL,
+        path: storagePath,
+        uploader: 'Admin Studio',
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+
+      status.textContent = `Uploaded "${file.name}" — Live updated across all open pages!`;
+    } catch (e) {
+      console.warn('Upload error:', e);
+      alert(`Upload error for "${file.name}": ` + e.message);
+    }
+  }
+  render();
+  fileInput.value = '';
+};
+
+// Event Listeners
+document.getElementById("refresh").onclick = () => scanStorageBucket();
+document.getElementById("search").oninput = render;
+document.getElementById("filter").onchange = render;
+
+// Initialize Auth & Listeners
+auth.onAuthStateChanged(user => {
+  if (!user) {
+    auth.signInAnonymously().catch(e => console.warn('Auth notice:', e.message));
+  }
+  startLiveMediaSync();
+});
+
+// Detach listeners when window closes
+window.addEventListener('beforeunload', () => {
+  activeListeners.forEach(unsub => { try { unsub(); } catch {} });
+});
+</script>
+</body>
+</html>
